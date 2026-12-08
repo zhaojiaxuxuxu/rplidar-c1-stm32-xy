@@ -1,0 +1,14 @@
+{
+  "width_mm": null,
+  "height_mm": null,
+  "origin_x_mm": null,
+  "origin_y_mm": null,
+  "x_steps_mm": null,
+  "y_steps_mm": null,
+  "clearance_mm": null,
+  "speed_mm_s": null,
+  "lidar_x_mm": null,
+  "lidar_y_mm": null,
+  "lidar_yaw_deg": null,
+  "angle_sign": null
+}
