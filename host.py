@@ -1,5 +1,6 @@
 """Launch the tabletop XY controller. Without arguments, all motion is simulated."""
 import argparse
+from collections import deque
 import json
 import math
 import time
@@ -7,6 +8,7 @@ import tkinter as tk
 from pathlib import Path
 from types import SimpleNamespace
 
+from console_view import Console
 from devices import Controller, Scanner
 from planner import velocity
 
@@ -46,32 +48,31 @@ class Window:
             self.controller = Controller(args.mcu)
             self.scanner = Scanner(args.lidar)
             self.scanner.start()
-        self.scale = min(800/self.bounds[0], 500/self.bounds[1])
-        self.height = self.bounds[1] * self.scale
-        self.canvas = tk.Canvas(root, width=self.bounds[0]*self.scale, height=self.height, bg="#162833")
-        self.canvas.pack()
-        self.canvas.bind("<Button-1>", self.target)
-        self.canvas.bind("<B3-Motion>", self.obstacle)
-        self.status = tk.StringVar()
-        tk.Label(root, textvariable=self.status).pack()
-        tk.Button(root, text="Start toward selected target", command=self.start).pack(side="left")
-        tk.Button(root, text="Stop", command=self.stop).pack(side="right")
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        root.bind("<Escape>", lambda _: self.stop())
         self.ready = False
         self.await_arm = 0
+        self.have_position = not self.controller
+        self.trace = deque(maxlen=1500)
+        self.motion = "待命"
+        self.command_speed = 0.0
+        self.view = Console(self)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind("<Escape>", lambda _: self.stop())
         self.tick()
 
-    def coords(self, event):
-        return event.x/self.scale, (self.height-event.y)/self.scale
+    def set_target(self, point):
+        self.goal = point
+        self.view.event(f"设置目标   X {point[0]:.2f}   Y {point[1]:.2f} mm")
+        if not self.running and self.ready:
+            self.set_state("待启动")
 
-    def target(self, event):
-        x, y = self.coords(event)
-        if 0 <= x <= self.bounds[0] and 0 <= y <= self.bounds[1]:
-            self.goal = x, y
+    def clear_trace(self):
+        self.trace.clear()
+        self.view.event("已清除显示轨迹")
 
-    def obstacle(self, event):
-        self.box = self.coords(event)
+    def set_state(self, state):
+        if self.motion != state:
+            self.motion = state
+            self.view.event(state)
 
     def start(self):
         if self.ready and self.goal and not self.running:
@@ -79,12 +80,15 @@ class Window:
                 self.controller.send("ARM")
                 self.await_arm = time.monotonic() + 0.18
             self.running = True
+            self.set_state("等待使能" if self.controller else "运行中")
 
-    def stop(self):
+    def stop(self, reason="已停车"):
         self.running = False
         self.await_arm = 0
+        self.command_speed = 0
         if self.controller:
             self.controller.send("STOP")
+        self.set_state(reason)
 
     def close(self):
         try:
@@ -101,14 +105,15 @@ class Window:
             bx, by = self.box
             self.points = [(bx+24*math.cos(i/10), by+24*math.sin(i/10)) for i in range(63)]
             self.ready = True
-            return "Simulation | Right-drag obstacle"
+            return "障碍物与位移来自桌面仿真"
         board, c = self.controller, self.c
         board.poll()
         stamp, scan = self.scanner.frame
         now = time.monotonic()
         self.ready = False
         if not board.state or now-board.last > 0.2:
-            return "Waiting for telemetry"
+            return "等待控制板遥测"
+        self.have_position = True
         _, x, y, mask, active, _ = board.state
         self.pos = c.origin_x_mm + x/c.x_steps_mm, c.origin_y_mm + y/c.y_steps_mm
         if stamp != self.frame_id:
@@ -119,53 +124,71 @@ class Window:
                 self.points.append((self.pos[0]+c.lidar_x_mm+distance*math.cos(yaw),
                                     self.pos[1]+c.lidar_y_mm+distance*math.sin(yaw)))
         if mask:
-            return f"Limit inputs active: {mask:04b}"
+            return f"限位触发 · {mask:04b}"
         if now-stamp > 0.35 or not scan:
-            return self.scanner.error or "Waiting for complete scan"
+            return self.scanner.error or "等待有效雷达扫描"
         if self.running and not active and now >= self.await_arm:
-            self.stop()
-            return "Controller disarmed"
+            self.stop("控制板已解除使能")
+            return "等待重新启动"
         self.ready = True
-        return "Live"
+        return f"扫描距今 {(now-stamp)*1000:.0f} ms · 遥测距今 {(now-board.last)*1000:.0f} ms"
 
-    def dot(self, point, radius, color):
-        x = point[0]*self.scale
-        y = self.height-point[1]*self.scale
-        self.canvas.create_oval(x-radius, y-radius, x+radius, y+radius, fill=color, outline="")
+    def refresh(self, detail):
+        view = self.view
+        view.state.config(text=self.motion)
+        view.hint.config(text=detail)
+        view.start.config(state="normal" if self.ready and self.goal and not self.running else "disabled")
+        fresh = not self.controller or (self.have_position and time.monotonic()-self.controller.last <= 0.2)
+        if fresh and (not self.trace or math.dist(self.pos, self.trace[-1]) >= 0.25):
+            self.trace.append(self.pos)
+        mask = "—"
+        if self.controller and fresh:
+            mask = f"{self.controller.state[3]:04b}"
+        have_scan = not self.controller or (self.frame_id and time.monotonic()-self.frame_id <= 0.35)
+        values = {
+            "X 位置": f"{self.pos[0]:.1f} mm" if fresh else "—",
+            "Y 位置": f"{self.pos[1]:.1f} mm" if fresh else "—",
+            "距目标": f"{math.dist(self.pos, self.goal):.1f} mm" if fresh and self.goal else "—",
+            "指令速度": f"{self.command_speed:.1f} mm/s",
+            "回波点数": str(len(self.points)) if have_scan else "—",
+            "限位输入": mask,
+        }
+        for key, value in values.items():
+            view.values[key].config(text=value)
+        view.plot()
 
     def tick(self):
         try:
             message = self.observe()
             if self.running and not self.ready:
-                self.stop()
+                self.stop("保护停车")
             if self.running and self.goal:
                 vx, vy = velocity(self.pos, self.goal, self.points, self.bounds, self.radius, self.speed)
                 if math.dist(self.pos, self.goal) < 1:
-                    self.stop()
-                    message += " | Arrived"
+                    self.stop("已到达")
                 elif self.controller:
                     if self.controller.state[4]:
                         self.await_arm = 0
-                        self.controller.move(round(vx*self.c.x_steps_mm), round(vy*self.c.y_steps_mm))
+                        sx = round(vx*self.c.x_steps_mm)
+                        sy = round(vy*self.c.y_steps_mm)
+                        self.controller.move(sx, sy)
+                        self.command_speed = math.hypot(sx/self.c.x_steps_mm, sy/self.c.y_steps_mm)
                 else:
+                    self.command_speed = math.hypot(vx, vy)
                     self.pos = self.pos[0]+vx*0.05, self.pos[1]+vy*0.05
-                if vx == vy == 0 and self.running:
-                    message += " | Path blocked"
-            self.canvas.delete("all")
-            for p in self.points:
-                self.dot(p, 2, "#f5ae62")
-            self.dot(self.pos, 6, "#65dec5")
-            if self.goal:
-                self.dot(self.goal, 5, "#fafafa")
-            self.status.set(f"{message} | XY {self.pos[0]:.1f}, {self.pos[1]:.1f} mm")
+                if self.running and not self.await_arm:
+                    self.set_state("运行中" if self.command_speed else "路径受阻")
+            self.refresh(message)
         except Exception as exc:
             self.running = self.ready = False
-            self.status.set(f"Controller fault: {exc}. Restart and verify reference.")
+            self.command_speed = 0
+            self.set_state("控制故障")
             if self.controller:
                 try:
                     self.controller.send("STOP")
                 except OSError:
                     pass
+            self.refresh(f"{exc} · 请重启并核对基准")
             return
         self.root.after(50, self.tick)
 
@@ -178,6 +201,5 @@ if __name__ == "__main__":
     if any(vars(args).values()) and not all(vars(args).values()):
         parser.error("Supply --config, --lidar and --mcu together")
     root = tk.Tk()
-    root.title("XY obstacle avoidance | " + ("Hardware" if args.config else "Simulation"))
     Window(root, args)
     root.mainloop()
